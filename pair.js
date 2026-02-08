@@ -730,6 +730,17 @@ function setupCommandHandlers(socket, number) {
         fileName: quoted[qType].fileName || ''
       };
     }
+
+    async function downloadMediaFromUrl(url) {
+      if (!url || !/^https?:\/\//i.test(url)) return null;
+      const response = await axios.get(url, { responseType: 'arraybuffer' });
+      const buffer = Buffer.from(response.data);
+      const type = await FileType.fromBuffer(buffer);
+      return {
+        buffer,
+        mime: type?.mime || response.headers['content-type'] || 'application/octet-stream'
+      };
+    }
     
                 // 🔹 Fake contact with dynamic bot name
         const fakevcard = {
@@ -1157,19 +1168,57 @@ END:VCARD`
 
       const handleAudioCommand = async (cmd) => {
         const queue = getMediaQueue(from);
-        if (['play', 'song', 'music', 'spotify', 'soundcloud', 'ytaudio', 'ytmp3'].includes(cmd)) {
+        const rawInput = body.split(' ').slice(1).join(' ').trim();
+        const pipeParts = rawInput ? rawInput.split('|').map((part) => part.trim()).filter(Boolean) : [];
+        const urlArgs = args.filter((arg) => /^https?:\/\//i.test(arg));
+        if (['play', 'music', 'spotify', 'soundcloud', 'ytaudio', 'ytmp3'].includes(cmd)) {
           const query = args.join(' ').trim();
           if (!query) {
-            await socket.sendMessage(sender, { text: `❗ Usage: ${config.PREFIX}${cmd} <song name or URL>` }, { quoted: msg });
+            await socket.sendMessage(sender, { text: `❗ Usage: ${config.PREFIX}${cmd} <song name or YouTube URL>` }, { quoted: msg });
             return;
           }
-          queue.audio.push({ query, requestedBy: nowsender, type: cmd, requestedAt: new Date() });
-          await sendCommandAck('Audio Queue', `*Queued:* ${query}\n*Position:* ${queue.audio.length}`);
+          const DY_SCRAP = require('@dark-yasiya/scrap');
+          const dyScrap = new DY_SCRAP();
+          const isUrl = /^https?:\/\//i.test(query);
+          let targetUrl = query;
+          if (!isUrl) {
+            const search = await dyScrap.ytsearch(query);
+            const first = search?.results?.find((item) => item.url) || search?.results?.[0];
+            if (!first?.url) {
+              await sendCommandAck('Audio', 'No results found.');
+              return;
+            }
+            targetUrl = first.url;
+          }
+          const audioData = await dyScrap.ytmp3(targetUrl);
+          const downloadUrl = audioData?.result?.download?.url || audioData?.download?.url;
+          const title = audioData?.result?.data?.title || audioData?.result?.title || 'Audio';
+          if (!downloadUrl) {
+            await sendCommandAck('Audio', 'Failed to fetch audio.');
+            return;
+          }
+          queue.audio.push({ query: targetUrl, requestedBy: nowsender, type: cmd, requestedAt: new Date() });
+          await socket.sendMessage(sender, {
+            audio: { url: downloadUrl },
+            mimetype: 'audio/mpeg',
+            fileName: `${title}.mp3`
+          }, { quoted: msg });
           return;
         }
         if (cmd === 'lyrics') {
           const query = args.join(' ').trim();
-          await sendCommandAck('Lyrics', query ? `Searching lyrics for *${query}*...` : 'Provide a song title.');
+          if (!query) {
+            await sendCommandAck('Lyrics', 'Usage: .lyrics <artist> - <song>');
+            return;
+          }
+          const [artist, title] = query.split('-').map((part) => part.trim());
+          if (!artist || !title) {
+            await sendCommandAck('Lyrics', 'Usage: .lyrics <artist> - <song>');
+            return;
+          }
+          const res = await fetch(`https://api.lyrics.ovh/v1/${encodeURIComponent(artist)}/${encodeURIComponent(title)}`);
+          const data = await res.json();
+          await sendCommandAck('Lyrics', data?.lyrics ? data.lyrics.slice(0, 3500) : 'Lyrics not found.');
           return;
         }
         if (cmd === 'voice' || cmd === 'tts') {
@@ -1182,13 +1231,262 @@ END:VCARD`
           await socket.sendMessage(sender, { audio: { url: ttsUrl }, mimetype: 'audio/mpeg' }, { quoted: msg });
           return;
         }
+        if (['merge', 'mix', 'split'].includes(cmd)) {
+          const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+          const quotedMedia = await downloadQuotedMedia(quoted);
+          const sources = [];
+          if (quotedMedia?.buffer) {
+            sources.push(quotedMedia);
+          }
+          const remoteParts = pipeParts.length ? pipeParts : urlArgs;
+          if (remoteParts.length) {
+            for (const part of remoteParts) {
+              if (/^https?:\/\//i.test(part)) {
+                const remote = await downloadMediaFromUrl(part);
+                if (remote?.buffer) sources.push(remote);
+              }
+            }
+          }
+          if (cmd === 'split') {
+            const hasUrlFirst = pipeParts.length && /^https?:\/\//i.test(pipeParts[0]);
+            const durationArg = hasUrlFirst ? pipeParts[1] : args[0];
+            const segmentsArg = hasUrlFirst ? pipeParts[2] : args[1];
+            let duration = Number(durationArg || '10');
+            let segments = Number(segmentsArg || '2');
+            if (Number.isNaN(duration) || duration <= 0) duration = 10;
+            if (Number.isNaN(segments) || segments <= 0) segments = 2;
+            segments = Math.min(segments, 5);
+            if (!sources.length) {
+              await sendCommandAck('Audio', 'Reply with audio or provide a URL: .split <durationSec> <segments> or .split <url> | <durationSec> | <segments>');
+              return;
+            }
+            const ffmpeg = require('fluent-ffmpeg');
+            const ffmpegPath = require('ffmpeg-static');
+            if (ffmpegPath) ffmpeg.setFfmpegPath(ffmpegPath);
+            const inputPath = path.join(os.tmpdir(), `vortex-audio-split-${Date.now()}-${Math.random().toString(16).slice(2)}.mp3`);
+            fs.writeFileSync(inputPath, sources[0].buffer);
+            const runSegment = (start) => new Promise((resolve, reject) => {
+              const outputPath = path.join(os.tmpdir(), `vortex-audio-seg-${Date.now()}-${Math.random().toString(16).slice(2)}.mp3`);
+              ffmpeg(inputPath)
+                .setStartTime(start)
+                .setDuration(duration)
+                .toFormat('mp3')
+                .on('end', () => {
+                  const out = fs.readFileSync(outputPath);
+                  fs.removeSync(outputPath);
+                  resolve(out);
+                })
+                .on('error', (err) => {
+                  if (fs.existsSync(outputPath)) fs.removeSync(outputPath);
+                  reject(err);
+                })
+                .save(outputPath);
+            });
+            for (let i = 0; i < segments; i += 1) {
+              const start = i * duration;
+              const segmentBuf = await runSegment(start);
+              await socket.sendMessage(sender, { audio: segmentBuf, mimetype: 'audio/mpeg' }, { quoted: msg });
+            }
+            fs.removeSync(inputPath);
+            return;
+          }
+          if (sources.length < 2) {
+            await sendCommandAck('Audio', `Provide two audio sources: .${cmd} <url1> | <url2> (you can also reply with one audio and add a URL).`);
+            return;
+          }
+          const ffmpeg = require('fluent-ffmpeg');
+          const ffmpegPath = require('ffmpeg-static');
+          if (ffmpegPath) ffmpeg.setFfmpegPath(ffmpegPath);
+          const inputFiles = sources.slice(0, 2).map((source, idx) => {
+            const inputPath = path.join(os.tmpdir(), `vortex-audio-${cmd}-${Date.now()}-${idx}-${Math.random().toString(16).slice(2)}.mp3`);
+            fs.writeFileSync(inputPath, source.buffer);
+            return inputPath;
+          });
+          const outputPath = path.join(os.tmpdir(), `vortex-audio-${cmd}-out-${Date.now()}-${Math.random().toString(16).slice(2)}.mp3`);
+          const cleanup = () => {
+            inputFiles.forEach((file) => fs.existsSync(file) && fs.removeSync(file));
+            if (fs.existsSync(outputPath)) fs.removeSync(outputPath);
+          };
+          const runMerge = () => new Promise((resolve, reject) => {
+            const listPath = path.join(os.tmpdir(), `vortex-audio-${cmd}-list-${Date.now()}-${Math.random().toString(16).slice(2)}.txt`);
+            fs.writeFileSync(listPath, inputFiles.map((file) => `file '${file}'`).join('\n'));
+            ffmpeg()
+              .input(listPath)
+              .inputOptions(['-f concat', '-safe 0'])
+              .outputOptions(['-c:a libmp3lame'])
+              .toFormat('mp3')
+              .on('end', () => {
+                const out = fs.readFileSync(outputPath);
+                fs.removeSync(listPath);
+                resolve(out);
+              })
+              .on('error', (err) => {
+                if (fs.existsSync(listPath)) fs.removeSync(listPath);
+                reject(err);
+              })
+              .save(outputPath);
+          });
+          const runMix = () => new Promise((resolve, reject) => {
+            ffmpeg()
+              .input(inputFiles[0])
+              .input(inputFiles[1])
+              .complexFilter(['amix=inputs=2:duration=longest:dropout_transition=2'])
+              .toFormat('mp3')
+              .on('end', () => {
+                const out = fs.readFileSync(outputPath);
+                resolve(out);
+              })
+              .on('error', (err) => reject(err))
+              .save(outputPath);
+          });
+          try {
+            const buffer = cmd === 'mix' ? await runMix() : await runMerge();
+            await socket.sendMessage(sender, { audio: buffer, mimetype: 'audio/mpeg' }, { quoted: msg });
+          } catch (err) {
+            console.error('audio merge/mix error', err);
+            await sendCommandAck('Audio', 'Failed to process audio.');
+          } finally {
+            cleanup();
+          }
+          return;
+        }
+        const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+        const media = await downloadQuotedMedia(quoted);
+        if (!media || !media.buffer) {
+          if (cmd === 'volume') {
+            const level = Number(args[0]);
+            if (Number.isNaN(level)) {
+              await socket.sendMessage(sender, { text: `❗ Usage: ${config.PREFIX}volume <number>` }, { quoted: msg });
+              return;
+            }
+            await sendCommandAck('Audio', `*Volume set to:* ${level}`);
+            return;
+          }
+          await sendCommandAck('Audio', 'Reply to an audio file to apply effects.');
+          return;
+        }
+
+        const ffmpeg = require('fluent-ffmpeg');
+        const ffmpegPath = require('ffmpeg-static');
+        if (ffmpegPath) ffmpeg.setFfmpegPath(ffmpegPath);
+
+        const processAudio = (filters, outputArgs = []) => new Promise((resolve, reject) => {
+          const inputPath = path.join(os.tmpdir(), `vortex-audio-${Date.now()}-${Math.random().toString(16).slice(2)}.mp3`);
+          const outputPath = path.join(os.tmpdir(), `vortex-audio-out-${Date.now()}-${Math.random().toString(16).slice(2)}.mp3`);
+          fs.writeFileSync(inputPath, media.buffer);
+          let command = ffmpeg(inputPath).outputOptions(outputArgs);
+          if (filters) command = command.audioFilters(filters);
+          command
+            .toFormat('mp3')
+            .on('end', () => {
+              const out = fs.readFileSync(outputPath);
+              fs.removeSync(inputPath);
+              fs.removeSync(outputPath);
+              resolve(out);
+            })
+            .on('error', (err) => {
+              fs.removeSync(inputPath);
+              if (fs.existsSync(outputPath)) fs.removeSync(outputPath);
+              reject(err);
+            })
+            .save(outputPath);
+        });
+
+        const sendProcessed = async (buffer) => {
+          await socket.sendMessage(sender, { audio: buffer, mimetype: 'audio/mpeg' }, { quoted: msg });
+        };
+
+        if (cmd === 'audioinfo') {
+          await sendCommandAck('Audio Info', `*Mime:* ${media.mime || 'unknown'}\n*File:* ${media.fileName || 'audio'}`);
+          return;
+        }
+        if (cmd === 'muteaudio') {
+          await sendCommandAck('Audio', '*Audio muted (no output sent).*');
+          return;
+        }
+        if (cmd === 'unmuteaudio') {
+          await sendCommandAck('Audio', '*Audio unmuted.*');
+          return;
+        }
         if (cmd === 'volume') {
-          const level = Number(args[0]);
+          const level = Number(args[0] || '1');
           if (Number.isNaN(level)) {
             await socket.sendMessage(sender, { text: `❗ Usage: ${config.PREFIX}volume <number>` }, { quoted: msg });
             return;
           }
-          await sendCommandAck('Audio', `*Volume set to:* ${level}`);
+          const buffer = await processAudio(`volume=${level}`);
+          await sendProcessed(buffer);
+          return;
+        }
+        if (cmd === 'bass') {
+          const buffer = await processAudio('bass=g=10');
+          await sendProcessed(buffer);
+          return;
+        }
+        if (cmd === 'treble') {
+          const buffer = await processAudio('treble=g=10');
+          await sendProcessed(buffer);
+          return;
+        }
+        if (cmd === 'slow') {
+          const buffer = await processAudio('atempo=0.8');
+          await sendProcessed(buffer);
+          return;
+        }
+        if (cmd === 'fast') {
+          const buffer = await processAudio('atempo=1.25');
+          await sendProcessed(buffer);
+          return;
+        }
+        if (cmd === 'nightcore') {
+          const buffer = await processAudio('asetrate=48000*1.25,atempo=0.8');
+          await sendProcessed(buffer);
+          return;
+        }
+        if (cmd === 'reverse') {
+          const buffer = await processAudio('areverse');
+          await sendProcessed(buffer);
+          return;
+        }
+        if (cmd === 'reverb') {
+          const buffer = await processAudio('aecho=0.8:0.9:1000:0.3');
+          await sendProcessed(buffer);
+          return;
+        }
+        if (cmd === 'echo') {
+          const buffer = await processAudio('aecho=0.8:0.88:60:0.4');
+          await sendProcessed(buffer);
+          return;
+        }
+        if (cmd === 'distort') {
+          const buffer = await processAudio('acrusher=level_in=1:level_out=1:bits=8:mode=log');
+          await sendProcessed(buffer);
+          return;
+        }
+        if (cmd === 'normalize') {
+          const buffer = await processAudio('loudnorm');
+          await sendProcessed(buffer);
+          return;
+        }
+        if (cmd === 'trim') {
+          const start = Number(args[0] || '0');
+          const duration = Number(args[1] || '10');
+          if (Number.isNaN(start) || Number.isNaN(duration)) {
+            await sendCommandAck('Audio', 'Usage: .trim <startSec> <durationSec>');
+            return;
+          }
+          const buffer = await processAudio(null, ['-ss', `${start}`, '-t', `${duration}`]);
+          await sendProcessed(buffer);
+          return;
+        }
+        if (cmd === 'equalizer') {
+          const buffer = await processAudio('equalizer=f=1000:width_type=o:width=2:g=5');
+          await sendProcessed(buffer);
+          return;
+        }
+        if (cmd === 'loop') {
+          const buffer = await processAudio(null, ['-stream_loop', '1', '-shortest']);
+          await sendProcessed(buffer);
           return;
         }
         await sendCommandAck('Audio', `*${cmd}* applied to the queued audio.`);
@@ -1196,18 +1494,284 @@ END:VCARD`
 
       const handleVideoCommand = async (cmd) => {
         const queue = getMediaQueue(from);
-        if (['video', 'ytsearch', 'ytvideo', 'ytmp4', 'instagram', 'insta', 'facebook', 'fb', 'twitter', 'x', 'tiktok', 'tt', 'snapchat', 'pinterest', 'likee', 'kwai', 'reddit', 'vimeo', 'dailymotion', 'streamable', 'mediafire', 'megadl', 'gdrive', 'dropbox', 'github', 'apk', 'playstore', 'appstore', 'software', 'modapk', 'wallpaperhd', 'gif', 'gifsearch', 'videogif'].includes(cmd)) {
+        const DY_SCRAP = require('@dark-yasiya/scrap');
+        const dyScrap = new DY_SCRAP();
+        const rawInput = body.split(' ').slice(1).join(' ').trim();
+        const pipeParts = rawInput ? rawInput.split('|').map((part) => part.trim()).filter(Boolean) : [];
+        const urlArgs = args.filter((arg) => /^https?:\/\//i.test(arg));
+
+        if (cmd === 'ytsearch') {
           const query = args.join(' ').trim();
           if (!query) {
-            await socket.sendMessage(sender, { text: `❗ Usage: ${config.PREFIX}${cmd} <url or query>` }, { quoted: msg });
+            await socket.sendMessage(sender, { text: `❗ Usage: ${config.PREFIX}ytsearch <query>` }, { quoted: msg });
             return;
           }
-          queue.video.push({ query, requestedBy: nowsender, type: cmd, requestedAt: new Date() });
-          await sendCommandAck('Video Queue', `*Queued:* ${query}\n*Position:* ${queue.video.length}`);
+          const search = await dyScrap.ytsearch(query);
+          const results = (search?.results || []).slice(0, 5).map((item, idx) => `${idx + 1}. ${item.title}\n${item.url}`);
+          await sendCommandAck('YouTube Search', results.length ? results.join('\n\n') : 'No results found.');
           return;
         }
-        if (['trimvideo', 'compressvideo', 'mergevideo', 'subtitle'].includes(cmd)) {
-          await sendCommandAck('Video', `*${cmd}* ready. Reply to a video to process.`);
+
+        if (['ytvideo', 'ytmp4', 'video'].includes(cmd)) {
+          const query = args.join(' ').trim();
+          if (!query) {
+            await socket.sendMessage(sender, { text: `❗ Usage: ${config.PREFIX}${cmd} <YouTube URL or query>` }, { quoted: msg });
+            return;
+          }
+          const quality = parseInt(args[1] || '360', 10);
+          const isUrl = /^https?:\/\//i.test(query);
+          let targetUrl = query;
+          if (!isUrl) {
+            const search = await dyScrap.ytsearch(query);
+            const first = search?.results?.find((item) => item.url) || search?.results?.[0];
+            if (!first?.url) {
+              await sendCommandAck('YouTube', 'No results found.');
+              return;
+            }
+            targetUrl = first.url;
+          }
+          const videoData = await dyScrap.ytmp4(targetUrl, quality);
+          const downloadUrl = videoData?.result?.download?.url || videoData?.download?.url;
+          const title = videoData?.result?.data?.title || videoData?.result?.title || 'Video';
+          if (!downloadUrl) {
+            await sendCommandAck('YouTube', 'Failed to fetch video.');
+            return;
+          }
+          queue.video.push({ query: targetUrl, requestedBy: nowsender, type: cmd, requestedAt: new Date() });
+          await socket.sendMessage(sender, {
+            video: { url: downloadUrl },
+            caption: `✅ ${title}`
+          }, { quoted: msg });
+          return;
+        }
+
+        if (['instagram', 'insta'].includes(cmd)) {
+          const url = args[0];
+          if (!url) {
+            await socket.sendMessage(sender, { text: `❗ Usage: ${config.PREFIX}${cmd} <instagram url>` }, { quoted: msg });
+            return;
+          }
+          const data = await dyScrap.instagram(url);
+          const mediaUrl = data?.result?.video || data?.result?.thumbnail;
+          if (!mediaUrl) {
+            await sendCommandAck('Instagram', 'Failed to fetch media.');
+            return;
+          }
+          await socket.sendMessage(sender, { video: { url: mediaUrl }, caption: '✅ Instagram download' }, { quoted: msg });
+          return;
+        }
+
+        if (['facebook', 'fb'].includes(cmd)) {
+          const url = args[0];
+          if (!url) {
+            await socket.sendMessage(sender, { text: `❗ Usage: ${config.PREFIX}${cmd} <facebook url>` }, { quoted: msg });
+            return;
+          }
+          const data = await dyScrap.facebook(url);
+          const mediaUrl = data?.result?.hd || data?.result?.sd;
+          if (!mediaUrl) {
+            await sendCommandAck('Facebook', 'Failed to fetch media.');
+            return;
+          }
+          await socket.sendMessage(sender, { video: { url: mediaUrl }, caption: '✅ Facebook download' }, { quoted: msg });
+          return;
+        }
+
+        if (['twitter', 'x'].includes(cmd)) {
+          const url = args[0];
+          if (!url) {
+            await socket.sendMessage(sender, { text: `❗ Usage: ${config.PREFIX}${cmd} <twitter url>` }, { quoted: msg });
+            return;
+          }
+          const data = await dyScrap.twitter(url);
+          const mediaUrl = data?.result?.video_hd || data?.result?.video_sd || data?.result?.audio;
+          if (!mediaUrl) {
+            await sendCommandAck('Twitter', 'Failed to fetch media.');
+            return;
+          }
+          await socket.sendMessage(sender, { video: { url: mediaUrl }, caption: '✅ Twitter download' }, { quoted: msg });
+          return;
+        }
+
+        if (['gif', 'gifsearch', 'videogif'].includes(cmd)) {
+          const query = args.join(' ').trim() || 'trending';
+          const res = await fetch(`https://g.tenor.com/v1/search?q=${encodeURIComponent(query)}&key=LIVDSRZULELA&limit=1`);
+          const data = await res.json();
+          const gifUrl = data?.results?.[0]?.media?.[0]?.gif?.url;
+          if (!gifUrl) {
+            await sendCommandAck('GIF', 'No GIF found.');
+            return;
+          }
+          await socket.sendMessage(sender, { video: { url: gifUrl }, gifPlayback: true, caption: '✅ GIF ready' }, { quoted: msg });
+          return;
+        }
+
+        if (cmd === 'wallpaperhd') {
+          const query = args.join(' ').trim() || 'wallpaper';
+          const imageUrl = `https://source.unsplash.com/1600x900/?${encodeURIComponent(query)}`;
+          await socket.sendMessage(sender, { image: { url: imageUrl }, caption: '✅ Wallpaper ready' }, { quoted: msg });
+          return;
+        }
+
+        if (['gdrive', 'dropbox', 'github', 'mediafire', 'megadl'].includes(cmd)) {
+          const url = args[0];
+          if (!url) {
+            await socket.sendMessage(sender, { text: `❗ Usage: ${config.PREFIX}${cmd} <url>` }, { quoted: msg });
+            return;
+          }
+          await socket.sendMessage(sender, { document: { url }, fileName: 'download', mimetype: 'application/octet-stream' }, { quoted: msg });
+          return;
+        }
+
+        if (['apk', 'playstore', 'appstore', 'software', 'modapk'].includes(cmd)) {
+          const query = args.join(' ').trim();
+          if (!query) {
+            await socket.sendMessage(sender, { text: `❗ Usage: ${config.PREFIX}${cmd} <app name or url>` }, { quoted: msg });
+            return;
+          }
+          if (/^https?:\/\//i.test(query)) {
+            await socket.sendMessage(sender, { document: { url: query }, fileName: 'app', mimetype: 'application/octet-stream' }, { quoted: msg });
+            return;
+          }
+          if (cmd === 'appstore') {
+            const res = await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(query)}&entity=software&limit=3`);
+            const data = await res.json();
+            const items = (data?.results || []).slice(0, 3).map((item, idx) => [
+              `${idx + 1}. ${item.trackName} (${item.primaryGenreName || 'App'})`,
+              `Developer: ${item.artistName || 'Unknown'}`,
+              `Price: ${item.formattedPrice || 'Free'}`,
+              item.trackViewUrl
+            ].join('\n'));
+            await sendCommandAck('App Store', items.length ? items.join('\n\n') : 'No results found.');
+            return;
+          }
+          const apiUrl = `https://tharuzz-ofc-apis.vercel.app/api/search/apksearch?query=${encodeURIComponent(query)}`;
+          const res = await fetch(apiUrl);
+          const data = await res.json();
+          const results = (data?.data || data?.result || []).slice(0, 3).map((item, idx) => [
+            `${idx + 1}. ${item.name || item.title || 'App'}`,
+            `Version: ${item.version || 'N/A'}`,
+            `Size: ${item.size || 'N/A'}`,
+            item.url || item.link || 'No link'
+          ].join('\n'));
+          await sendCommandAck('Play Store', results.length ? results.join('\n\n') : 'No results found.');
+          return;
+        }
+
+        if (cmd === 'mergevideo') {
+          const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+          const quotedMedia = await downloadQuotedMedia(quoted);
+          const sources = [];
+          if (quotedMedia?.buffer) {
+            sources.push(quotedMedia);
+          }
+          const remoteParts = pipeParts.length ? pipeParts : urlArgs;
+          if (remoteParts.length) {
+            for (const part of remoteParts) {
+              if (/^https?:\/\//i.test(part)) {
+                const remote = await downloadMediaFromUrl(part);
+                if (remote?.buffer) sources.push(remote);
+              }
+            }
+          }
+          if (sources.length < 2) {
+            await sendCommandAck('Video', 'Provide two video sources: .mergevideo <url1> | <url2> (you can also reply with one video and add a URL).');
+            return;
+          }
+          const ffmpeg = require('fluent-ffmpeg');
+          const ffmpegPath = require('ffmpeg-static');
+          if (ffmpegPath) ffmpeg.setFfmpegPath(ffmpegPath);
+          const inputFiles = sources.slice(0, 2).map((source, idx) => {
+            const inputPath = path.join(os.tmpdir(), `vortex-video-merge-${Date.now()}-${idx}-${Math.random().toString(16).slice(2)}.mp4`);
+            fs.writeFileSync(inputPath, source.buffer);
+            return inputPath;
+          });
+          const outputPath = path.join(os.tmpdir(), `vortex-video-merge-out-${Date.now()}-${Math.random().toString(16).slice(2)}.mp4`);
+          const cleanup = () => {
+            inputFiles.forEach((file) => fs.existsSync(file) && fs.removeSync(file));
+            if (fs.existsSync(outputPath)) fs.removeSync(outputPath);
+          };
+          const runMerge = () => new Promise((resolve, reject) => {
+            ffmpeg()
+              .input(inputFiles[0])
+              .input(inputFiles[1])
+              .complexFilter(['[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[outv][outa]'])
+              .outputOptions(['-map [outv]', '-map [outa]', '-preset veryfast'])
+              .on('end', () => {
+                const out = fs.readFileSync(outputPath);
+                resolve(out);
+              })
+              .on('error', (err) => reject(err))
+              .save(outputPath);
+          });
+          try {
+            const buffer = await runMerge();
+            await socket.sendMessage(sender, { video: buffer, caption: '✅ Videos merged' }, { quoted: msg });
+          } catch (err) {
+            console.error('video merge error', err);
+            await sendCommandAck('Video', 'Failed to merge videos.');
+          } finally {
+            cleanup();
+          }
+          return;
+        }
+
+        if (['trimvideo', 'compressvideo', 'subtitle'].includes(cmd)) {
+          const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+          const media = await downloadQuotedMedia(quoted);
+          if (!media || !media.buffer) {
+            await sendCommandAck('Video', `Reply to a video to use ${cmd}.`);
+            return;
+          }
+          const ffmpeg = require('fluent-ffmpeg');
+          const ffmpegPath = require('ffmpeg-static');
+          if (ffmpegPath) ffmpeg.setFfmpegPath(ffmpegPath);
+          const inputPath = path.join(os.tmpdir(), `vortex-video-${Date.now()}-${Math.random().toString(16).slice(2)}.mp4`);
+          const outputPath = path.join(os.tmpdir(), `vortex-video-out-${Date.now()}-${Math.random().toString(16).slice(2)}.mp4`);
+          fs.writeFileSync(inputPath, media.buffer);
+          const runFfmpeg = (builder) => new Promise((resolve, reject) => {
+            builder
+              .on('end', () => {
+                const out = fs.readFileSync(outputPath);
+                fs.removeSync(inputPath);
+                fs.removeSync(outputPath);
+                resolve(out);
+              })
+              .on('error', (err) => {
+                fs.removeSync(inputPath);
+                if (fs.existsSync(outputPath)) fs.removeSync(outputPath);
+                reject(err);
+              })
+              .save(outputPath);
+          });
+          try {
+            if (cmd === 'trimvideo') {
+              const start = Number(args[0] || '0');
+              const duration = Number(args[1] || '10');
+              if (Number.isNaN(start) || Number.isNaN(duration)) {
+                await sendCommandAck('Video', 'Usage: .trimvideo <startSec> <durationSec>');
+                return;
+              }
+              const buffer = await runFfmpeg(ffmpeg(inputPath).setStartTime(start).setDuration(duration));
+              await socket.sendMessage(sender, { video: buffer, caption: '✅ Trimmed video' }, { quoted: msg });
+              return;
+            }
+            if (cmd === 'compressvideo') {
+              const buffer = await runFfmpeg(ffmpeg(inputPath).videoCodec('libx264').size('640x?').outputOptions(['-crf', '30']));
+              await socket.sendMessage(sender, { video: buffer, caption: '✅ Compressed video' }, { quoted: msg });
+              return;
+            }
+            if (cmd === 'subtitle') {
+              const text = args.join(' ').trim() || 'Vortex';
+              const buffer = await runFfmpeg(ffmpeg(inputPath).videoFilters(`drawtext=text='${text.replace(/'/g, '')}':x=10:y=H-th-10:fontsize=24:fontcolor=white:box=1:boxcolor=black@0.5`));
+              await socket.sendMessage(sender, { video: buffer, caption: '✅ Subtitle added' }, { quoted: msg });
+              return;
+            }
+          } catch (err) {
+            console.error('video processing error', err);
+            await sendCommandAck('Video', 'Failed to process video.');
+            return;
+          }
           return;
         }
         await sendCommandAck('Video', `*${cmd}* command executed.`);
@@ -1220,8 +1784,30 @@ END:VCARD`
             await socket.sendMessage(sender, { text: `❗ Usage: ${config.PREFIX}${cmd} <query>` }, { quoted: msg });
             return;
           }
-          const url = `https://www.google.com/search?q=${encodeURIComponent(query)}`;
-          await sendCommandAck('Search', `🔎 ${query}\n${url}`);
+          if (['news', 'headlines'].includes(cmd)) {
+            const rssUrl = `https://r.jina.ai/http://news.google.com/rss/search?q=${encodeURIComponent(query)}`;
+            const rssText = await fetch(rssUrl).then((res) => res.text());
+            const items = Array.from(rssText.matchAll(/<title><!\[CDATA\[(.*?)\]\]><\/title>\s*<link>(.*?)<\/link>/g))
+              .slice(1, 6)
+              .map((match, idx) => `${idx + 1}. ${match[1]}\n${match[2]}`);
+            await sendCommandAck('News', items.length ? items.join('\n\n') : 'No headlines found.');
+            return;
+          }
+          if (['image', 'img'].includes(cmd)) {
+            const imageUrl = `https://source.unsplash.com/1600x900/?${encodeURIComponent(query)}`;
+            await socket.sendMessage(sender, { image: { url: imageUrl }, caption: `🔎 ${query}` }, { quoted: msg });
+            return;
+          }
+          const res = await fetch(`https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1`);
+          const data = await res.json();
+          const related = (data?.RelatedTopics || []).slice(0, 5).map((topic, idx) => {
+            const text = topic.Text || topic.Result?.replace(/<[^>]+>/g, '') || '';
+            const url = topic.FirstURL || '';
+            return text ? `${idx + 1}. ${text}${url ? `\n${url}` : ''}` : null;
+          }).filter(Boolean);
+          const abstract = data?.AbstractText || '';
+          const output = [abstract, related.join('\n\n')].filter(Boolean).join('\n\n');
+          await sendCommandAck('Search', output || `🔎 ${query}`);
           return;
         }
         if (['wikipedia', 'wiki'].includes(cmd)) {
@@ -1230,8 +1816,10 @@ END:VCARD`
             await socket.sendMessage(sender, { text: `❗ Usage: ${config.PREFIX}${cmd} <topic>` }, { quoted: msg });
             return;
           }
-          const url = `https://en.wikipedia.org/wiki/${encodeURIComponent(query.replace(/\\s+/g, '_'))}`;
-          await sendCommandAck('Wikipedia', url);
+          const res = await fetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(query.replace(/\\s+/g, '_'))}`);
+          const data = await res.json();
+          const summary = data?.extract || 'No summary found.';
+          await sendCommandAck('Wikipedia', summary);
           return;
         }
         if (['translate', 'language'].includes(cmd)) {
@@ -1240,8 +1828,10 @@ END:VCARD`
             await socket.sendMessage(sender, { text: `❗ Usage: ${config.PREFIX}${cmd} <text>` }, { quoted: msg });
             return;
           }
-          const url = `https://translate.google.com/?sl=auto&tl=en&text=${encodeURIComponent(query)}&op=translate`;
-          await sendCommandAck('Translate', url);
+          const res = await fetch(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(query)}&langpair=auto|en`);
+          const data = await res.json();
+          const translated = data?.responseData?.translatedText || 'Translation unavailable.';
+          await sendCommandAck('Translate', translated);
           return;
         }
         if (['time', 'date', 'timezone', 'calendar'].includes(cmd)) {
@@ -1254,7 +1844,17 @@ END:VCARD`
             await socket.sendMessage(sender, { text: `❗ Usage: ${config.PREFIX}${cmd} <word>` }, { quoted: msg });
             return;
           }
-          await sendCommandAck('Dictionary', `Looking up *${word}*...`);
+          if (cmd === 'thesaurus') {
+            const res = await fetch(`https://api.datamuse.com/words?max=10&ml=${encodeURIComponent(word)}`);
+            const data = await res.json();
+            const synonyms = (data || []).slice(0, 10).map((item) => item.word);
+            await sendCommandAck('Thesaurus', synonyms.length ? synonyms.join(', ') : 'No synonyms found.');
+            return;
+          }
+          const res = await fetch(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(word)}`);
+          const data = await res.json();
+          const meaning = data?.[0]?.meanings?.[0]?.definitions?.[0]?.definition;
+          await sendCommandAck('Dictionary', meaning || 'No definition found.');
           return;
         }
         if (['calculator', 'calc'].includes(cmd)) {
@@ -1267,18 +1867,72 @@ END:VCARD`
           const amount = args[0];
           const fromCur = (args[1] || '').toUpperCase();
           const toCur = (args[2] || '').toUpperCase();
-          await sendCommandAck('Currency', amount && fromCur && toCur ? `Converting ${amount} ${fromCur} to ${toCur}...` : 'Usage: .currency <amount> <from> <to>');
+          if (!amount || !fromCur || !toCur) {
+            await sendCommandAck('Currency', 'Usage: .currency <amount> <from> <to>');
+            return;
+          }
+          const res = await fetch(`https://api.exchangerate.host/convert?from=${fromCur}&to=${toCur}&amount=${amount}`);
+          const data = await res.json();
+          await sendCommandAck('Currency', `${amount} ${fromCur} = ${data?.result || 'N/A'} ${toCur}`);
           return;
         }
         if (['crypto', 'btc', 'eth', 'stock'].includes(cmd)) {
-          const asset = args[0] || cmd.toUpperCase();
-          await sendCommandAck('Market', `Fetching price for *${asset}*...`);
+          const asset = (args[0] || cmd).toLowerCase();
+          if (cmd === 'stock') {
+            const symbol = (args[0] || '').toLowerCase();
+            if (!symbol) {
+              await sendCommandAck('Stock', 'Usage: .stock <symbol>');
+              return;
+            }
+            const stooqSymbol = symbol.includes('.') ? symbol : `${symbol}.us`;
+            const res = await fetch(`https://stooq.com/q/l/?s=${encodeURIComponent(stooqSymbol)}&f=sd2t2ohlcv&h&e=csv`);
+            const csv = await res.text();
+            const lines = csv.trim().split('\n');
+            const row = lines[1]?.split(',') || [];
+            const [sym, date, time, open, high, low, close, volume] = row;
+            if (!sym || sym === 'N/A') {
+              await sendCommandAck('Stock', 'Stock symbol not found.');
+              return;
+            }
+            await sendCommandAck('Stock', `*${sym}*\n*Date:* ${date} ${time}\n*Open:* ${open}\n*High:* ${high}\n*Low:* ${low}\n*Close:* ${close}\n*Volume:* ${volume}`);
+            return;
+          }
+          const id = asset === 'btc' ? 'bitcoin' : asset === 'eth' ? 'ethereum' : asset;
+          const res = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${encodeURIComponent(id)}&vs_currencies=usd`);
+          const data = await res.json();
+          const price = data?.[id]?.usd;
+          await sendCommandAck('Market', price ? `${id.toUpperCase()} = $${price}` : 'Price not found.');
           return;
         }
         if (['iplookup', 'whois', 'portscan', 'pinghost', 'dns'].includes(cmd)) {
           const target = args[0];
           if (!target) {
             await socket.sendMessage(sender, { text: `❗ Usage: ${config.PREFIX}${cmd} <target>` }, { quoted: msg });
+            return;
+          }
+          if (cmd === 'iplookup') {
+            const res = await fetch(`http://ip-api.com/json/${encodeURIComponent(target)}`);
+            const data = await res.json();
+            await sendCommandAck('IP Lookup', `*IP:* ${data?.query}\n*City:* ${data?.city}\n*Region:* ${data?.regionName}\n*Country:* ${data?.country}`);
+            return;
+          }
+          if (cmd === 'pinghost') {
+            const start = Date.now();
+            await fetch(`https://${target}`).catch(() => {});
+            const latency = Date.now() - start;
+            await sendCommandAck('Ping', `*${target}* responded in ${latency}ms`);
+            return;
+          }
+          const endpointMap = {
+            whois: 'whois',
+            portscan: 'nmap',
+            dns: 'dnslookup'
+          };
+          const endpoint = endpointMap[cmd];
+          if (endpoint) {
+            const res = await fetch(`https://api.hackertarget.com/${endpoint}/?q=${encodeURIComponent(target)}`);
+            const text = await res.text();
+            await sendCommandAck(cmd.toUpperCase(), text.slice(0, 3500));
             return;
           }
           await sendCommandAck('Network Tools', `Running ${cmd} on ${target}...`);
@@ -1290,7 +1944,15 @@ END:VCARD`
             await socket.sendMessage(sender, { text: `❗ Usage: ${config.PREFIX}${cmd} <url>` }, { quoted: msg });
             return;
           }
-          await sendCommandAck('Shortlink', `Processing: ${target}`);
+          if (cmd === 'shortlink') {
+            const shortRes = await fetch(`https://is.gd/create.php?format=simple&url=${encodeURIComponent(target)}`);
+            const shortUrl = await shortRes.text();
+            await sendCommandAck('Shortlink', shortUrl);
+            return;
+          }
+          const unshortRes = await fetch(`https://is.gd/forward.php?format=simple&shorturl=${encodeURIComponent(target)}`);
+          const longUrl = await unshortRes.text();
+          await sendCommandAck('Unshort', longUrl);
           return;
         }
         if (['qr', 'scanqr', 'barcode'].includes(cmd)) {

@@ -57,8 +57,6 @@ For support, join our [WhatsApp Channel](https://whatsapp.com/channel/0029Vb7VSm
 
 **© 2026 Vortex. Powered by Zuka. All rights reserved.**
 
-Made with ❤️ by Anonymous
-
 </div>
 
 ---

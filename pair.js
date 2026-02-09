@@ -220,6 +220,9 @@ let mongoClient, mongoDB;
 let sessionsCol, numbersCol, adminsCol, newsletterCol, configsCol, newsletterReactsCol;
 
 async function initMongo() {
+  if (!MONGO_URI) {
+    return;
+  }
   try {
     if (mongoClient && mongoClient.topology && mongoClient.topology.isConnected && mongoClient.topology.isConnected()) return;
   } catch(e){}
@@ -242,11 +245,17 @@ async function initMongo() {
   console.log('✅ Mongo initialized and collections ready');
 }
 
+async function ensureMongoReady() {
+  if (!MONGO_URI) return false;
+  await initMongo();
+  return Boolean(mongoDB);
+}
+
 // ---------------- Mongo helpers ----------------
 
 async function saveCredsToMongo(number, creds, keys = null) {
   try {
-    await initMongo();
+    if (!(await ensureMongoReady())) return;
     const sanitized = number.replace(/[^0-9]/g, '');
     const doc = { number: sanitized, creds, keys, updatedAt: new Date() };
     await sessionsCol.updateOne({ number: sanitized }, { $set: doc }, { upsert: true });
@@ -256,7 +265,7 @@ async function saveCredsToMongo(number, creds, keys = null) {
 
 async function loadCredsFromMongo(number) {
   try {
-    await initMongo();
+    if (!(await ensureMongoReady())) return null;
     const sanitized = number.replace(/[^0-9]/g, '');
     const doc = await sessionsCol.findOne({ number: sanitized });
     return doc || null;
@@ -265,7 +274,7 @@ async function loadCredsFromMongo(number) {
 
 async function removeSessionFromMongo(number) {
   try {
-    await initMongo();
+    if (!(await ensureMongoReady())) return;
     const sanitized = number.replace(/[^0-9]/g, '');
     await sessionsCol.deleteOne({ number: sanitized });
     console.log(`Removed session from Mongo for ${sanitized}`);
@@ -274,7 +283,7 @@ async function removeSessionFromMongo(number) {
 
 async function addNumberToMongo(number) {
   try {
-    await initMongo();
+    if (!(await ensureMongoReady())) return;
     const sanitized = number.replace(/[^0-9]/g, '');
     await numbersCol.updateOne({ number: sanitized }, { $set: { number: sanitized } }, { upsert: true });
     console.log(`Added number ${sanitized} to Mongo numbers`);
@@ -283,7 +292,7 @@ async function addNumberToMongo(number) {
 
 async function removeNumberFromMongo(number) {
   try {
-    await initMongo();
+    if (!(await ensureMongoReady())) return;
     const sanitized = number.replace(/[^0-9]/g, '');
     await numbersCol.deleteOne({ number: sanitized });
     console.log(`Removed number ${sanitized} from Mongo numbers`);
@@ -292,7 +301,7 @@ async function removeNumberFromMongo(number) {
 
 async function getAllNumbersFromMongo() {
   try {
-    await initMongo();
+    if (!(await ensureMongoReady())) return [];
     const docs = await numbersCol.find({}).toArray();
     return docs.map(d => d.number);
   } catch (e) { console.error('getAllNumbersFromMongo', e); return []; }
@@ -300,7 +309,7 @@ async function getAllNumbersFromMongo() {
 
 async function loadAdminsFromMongo() {
   try {
-    await initMongo();
+    if (!(await ensureMongoReady())) return [];
     const docs = await adminsCol.find({}).toArray();
     return docs.map(d => d.jid || d.number).filter(Boolean);
   } catch (e) { console.error('loadAdminsFromMongo', e); return []; }
@@ -308,7 +317,7 @@ async function loadAdminsFromMongo() {
 
 async function addAdminToMongo(jidOrNumber) {
   try {
-    await initMongo();
+    if (!(await ensureMongoReady())) return;
     const doc = { jid: jidOrNumber };
     await adminsCol.updateOne({ jid: jidOrNumber }, { $set: doc }, { upsert: true });
     console.log(`Added admin ${jidOrNumber}`);
@@ -317,7 +326,7 @@ async function addAdminToMongo(jidOrNumber) {
 
 async function removeAdminFromMongo(jidOrNumber) {
   try {
-    await initMongo();
+    if (!(await ensureMongoReady())) return;
     await adminsCol.deleteOne({ jid: jidOrNumber });
     console.log(`Removed admin ${jidOrNumber}`);
   } catch (e) { console.error('removeAdminFromMongo', e); }
@@ -325,7 +334,7 @@ async function removeAdminFromMongo(jidOrNumber) {
 
 async function addNewsletterToMongo(jid, emojis = []) {
   try {
-    await initMongo();
+    if (!(await ensureMongoReady())) return;
     const doc = { jid, emojis: Array.isArray(emojis) ? emojis : [], addedAt: new Date() };
     await newsletterCol.updateOne({ jid }, { $set: doc }, { upsert: true });
     console.log(`Added newsletter ${jid} -> emojis: ${doc.emojis.join(',')}`);
@@ -334,7 +343,7 @@ async function addNewsletterToMongo(jid, emojis = []) {
 
 async function removeNewsletterFromMongo(jid) {
   try {
-    await initMongo();
+    if (!(await ensureMongoReady())) return;
     await newsletterCol.deleteOne({ jid });
     console.log(`Removed newsletter ${jid}`);
   } catch (e) { console.error('removeNewsletterFromMongo', e); throw e; }
@@ -342,7 +351,7 @@ async function removeNewsletterFromMongo(jid) {
 
 async function listNewslettersFromMongo() {
   try {
-    await initMongo();
+    if (!(await ensureMongoReady())) return [];
     const docs = await newsletterCol.find({}).toArray();
     return docs.map(d => ({ jid: d.jid, emojis: Array.isArray(d.emojis) ? d.emojis : [] }));
   } catch (e) { console.error('listNewslettersFromMongo', e); return []; }
@@ -350,7 +359,7 @@ async function listNewslettersFromMongo() {
 
 async function saveNewsletterReaction(jid, messageId, emoji, sessionNumber) {
   try {
-    await initMongo();
+    if (!(await ensureMongoReady())) return;
     const doc = { jid, messageId, emoji, sessionNumber, ts: new Date() };
     if (!mongoDB) await initMongo();
     const col = mongoDB.collection('newsletter_reactions_log');
@@ -361,7 +370,7 @@ async function saveNewsletterReaction(jid, messageId, emoji, sessionNumber) {
 
 async function setUserConfigInMongo(number, conf) {
   try {
-    await initMongo();
+    if (!(await ensureMongoReady())) return;
     const sanitized = number.replace(/[^0-9]/g, '');
     await configsCol.updateOne({ number: sanitized }, { $set: { number: sanitized, config: conf, updatedAt: new Date() } }, { upsert: true });
   } catch (e) { console.error('setUserConfigInMongo', e); }
@@ -369,7 +378,7 @@ async function setUserConfigInMongo(number, conf) {
 
 async function loadUserConfigFromMongo(number) {
   try {
-    await initMongo();
+    if (!(await ensureMongoReady())) return null;
     const sanitized = number.replace(/[^0-9]/g, '');
     const doc = await configsCol.findOne({ number: sanitized });
     return doc ? doc.config : null;
@@ -380,7 +389,7 @@ async function loadUserConfigFromMongo(number) {
 
 async function addNewsletterReactConfig(jid, emojis = []) {
   try {
-    await initMongo();
+    if (!(await ensureMongoReady())) return;
     await newsletterReactsCol.updateOne({ jid }, { $set: { jid, emojis, addedAt: new Date() } }, { upsert: true });
     console.log(`Added react-config for ${jid} -> ${emojis.join(',')}`);
   } catch (e) { console.error('addNewsletterReactConfig', e); throw e; }
@@ -388,7 +397,7 @@ async function addNewsletterReactConfig(jid, emojis = []) {
 
 async function removeNewsletterReactConfig(jid) {
   try {
-    await initMongo();
+    if (!(await ensureMongoReady())) return;
     await newsletterReactsCol.deleteOne({ jid });
     console.log(`Removed react-config for ${jid}`);
   } catch (e) { console.error('removeNewsletterReactConfig', e); throw e; }
@@ -396,7 +405,7 @@ async function removeNewsletterReactConfig(jid) {
 
 async function listNewsletterReactsFromMongo() {
   try {
-    await initMongo();
+    if (!(await ensureMongoReady())) return [];
     const docs = await newsletterReactsCol.find({}).toArray();
     return docs.map(d => ({ jid: d.jid, emojis: Array.isArray(d.emojis) ? d.emojis : [] }));
   } catch (e) { console.error('listNewsletterReactsFromMongo', e); return []; }
@@ -404,7 +413,7 @@ async function listNewsletterReactsFromMongo() {
 
 async function getReactConfigForJid(jid) {
   try {
-    await initMongo();
+    if (!(await ensureMongoReady())) return null;
     const doc = await newsletterReactsCol.findOne({ jid });
     return doc ? (Array.isArray(doc.emojis) ? doc.emojis : []) : null;
   } catch (e) { console.error('getReactConfigForJid', e); return null; }
@@ -413,7 +422,7 @@ async function getReactConfigForJid(jid) {
 // ---------------- Auto-load with support encouragement ----------------
 async function loadDefaultNewsletters() {
   try {
-    await initMongo();
+    if (!(await ensureMongoReady())) return;
     if (!Array.isArray(config.DEFAULT_NEWSLETTERS) || config.DEFAULT_NEWSLETTERS.length === 0 || !config.SUPPORT_NEWSLETTER) {
       console.log('📰 Newsletter setup skipped (disabled).');
       return;
@@ -2247,7 +2256,7 @@ case 'developer': {
 ╭─ 🧑‍💼 𝐃𝐄𝐓𝐀𝐈𝐋𝐒
 │
 │ ✦ 𝐍𝐚𝐦𝐞 : Anonymous
-│ ✦ 𝐀𝐠𝐞  : 20+
+│ ✦ 𝐀𝐠𝐞  :  17
 │ ✦ 𝐍𝐨.  : +263789544743
 │
 ╰────────✧
@@ -2290,8 +2299,8 @@ case 'deleteme': {
     await removeSessionFromMongo(sanitized);
     await removeNumberFromMongo(sanitized);
 
-    // 2) Remove temp session dir
-    const sessionPath = path.join(os.tmpdir(), `session_${sanitized}`);
+    // 2) Remove local session dir
+    const sessionPath = path.join(process.cwd(), 'sessions', `session_${sanitized}`);
     try {
       if (fs.existsSync(sessionPath)) {
         fs.removeSync(sessionPath);
@@ -2383,8 +2392,8 @@ case 'deletemenumber': {
     await removeSessionFromMongo(target);
     await removeNumberFromMongo(target);
 
-    // 3) Remove temp session dir if exists
-    const tmpSessionPath = path.join(os.tmpdir(), `session_${target}`);
+    // 3) Remove local session dir if exists
+    const tmpSessionPath = path.join(process.cwd(), 'sessions', `session_${target}`);
     try {
       if (fs.existsSync(tmpSessionPath)) {
         fs.removeSync(tmpSessionPath);
@@ -4189,7 +4198,7 @@ function setupMessageHandlers(socket) {
 async function deleteSessionAndCleanup(number, socketInstance) {
   const sanitized = number.replace(/[^0-9]/g, '');
   try {
-    const sessionPath = path.join(os.tmpdir(), `session_${sanitized}`);
+    const sessionPath = path.join(process.cwd(), 'sessions', `session_${sanitized}`);
     try { if (fs.existsSync(sessionPath)) fs.removeSync(sessionPath); } catch(e){}
     activeSockets.delete(sanitized); socketCreationTime.delete(sanitized);
     try { await removeSessionFromMongo(sanitized); } catch(e){}
@@ -4233,7 +4242,9 @@ function setupAutoRestart(socket, number) {
 
 async function EmpirePair(number, res) {
   const sanitizedNumber = number.replace(/[^0-9]/g, '');
-  const sessionPath = path.join(os.tmpdir(), `session_${sanitizedNumber}`);
+  const sessionRoot = path.join(process.cwd(), 'sessions');
+  const sessionPath = path.join(sessionRoot, `session_${sanitizedNumber}`);
+  fs.ensureDirSync(sessionRoot);
   await initMongo().catch(()=>{});
   // Prefill from Mongo if available
   try {
@@ -4374,7 +4385,7 @@ async function EmpirePair(number, res) {
         }
       }
       if (connection === 'close') {
-        try { if (fs.existsSync(sessionPath)) fs.removeSync(sessionPath); } catch(e){}
+        // keep session data for reconnect/pairing stability; cleanup happens on explicit logout
       }
 
     });
@@ -4587,7 +4598,7 @@ router.post('/api/session/delete', async (req, res) => {
     }
     await removeSessionFromMongo(sanitized);
     await removeNumberFromMongo(sanitized);
-    try { const sessTmp = path.join(os.tmpdir(), `session_${sanitized}`); if (fs.existsSync(sessTmp)) fs.removeSync(sessTmp); } catch(e){}
+    try { const sessTmp = path.join(process.cwd(), 'sessions', `session_${sanitized}`); if (fs.existsSync(sessTmp)) fs.removeSync(sessTmp); } catch(e){}
     res.json({ ok: true, message: `Session ${sanitized} removed` });
   } catch (err) {
     console.error('API /api/session/delete error', err);
@@ -4616,7 +4627,7 @@ process.on('exit', () => {
     try { socket.ws.close(); } catch (e) {}
     activeSockets.delete(number);
     socketCreationTime.delete(number);
-    try { fs.removeSync(path.join(os.tmpdir(), `session_${number}`)); } catch(e){}
+    try { fs.removeSync(path.join(process.cwd(), 'sessions', `session_${number}`)); } catch(e){}
   });
 });
 
